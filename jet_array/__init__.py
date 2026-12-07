@@ -55,6 +55,7 @@ from collections.abc import Callable
 from typing import Any
 
 from functools import partial
+import inspect
 
 import numpy as np
 
@@ -347,6 +348,18 @@ class JetTracer(core.Tracer):
             return self
 
 
+# Newer JAX passes the abstract values of the arguments to ``bind_with_trace``.
+_BIND_TAKES_AVALS = "avals" in inspect.signature(
+    core.Primitive.bind_with_trace).parameters
+
+
+def _bind_with_trace(primitive, trace, primals, params):
+    if _BIND_TAKES_AVALS:
+        avals = tuple(core.typeof(p) for p in primals)
+        return primitive.bind_with_trace(trace, tuple(primals), avals, params)
+    return primitive.bind_with_trace(trace, primals, params)
+
+
 class JetTrace(core.Trace):
     __slots__ = ("tag", "parent_trace", "order", "effective_order", "log_space")
 
@@ -369,12 +382,26 @@ class JetTrace(core.Trace):
         else:
             return val, zero_series
 
+    def stage_value(self, val):
+        # Required of a Trace by newer JAX: lift a value into this trace.
+        primal, series = self.to_primal_terms_pair(val)
+        new_primal = self.parent_trace.stage_value(primal)
+        if series is zero_series:
+            new_series = zero_series
+        else:
+            new_series = jax.tree_util.tree_map(
+                self.parent_trace.stage_value, series)
+        return JetTracer(self, new_primal, new_series)
+
     def process_primitive(self, primitive, tracers, params):
         primals_in, series_in = unzip2(map(self.to_primal_terms_pair, tracers))
 
-        if series_in is zero_series:
-            primal_out = primitive.bind_with_trace(
-                self.parent_trace, primals_in, params
+        # No argument carries a series (this includes a primitive with no
+        # arguments, such as ``iota``): the output is a constant of the
+        # expansion, so no jet rule is needed.
+        if all(s is zero_series for s in series_in):
+            primal_out = _bind_with_trace(
+                primitive, self.parent_trace, primals_in, params
             )
             if primitive.multiple_results:
                 return [JetTracer(self, p, zero_series) for p in primal_out]
@@ -547,6 +574,10 @@ deflinear(lax.reduce_window_sum_p)
 deflinear(lax.fft_p)
 deflinear(lax.copy_p)
 deflinear(dispatch.device_put_p)
+# ``jnp.stack`` and ``jnp.unstack`` have primitives of their own in newer JAX.
+for _name in ("stack_p", "unstack_p"):
+    if hasattr(lax, _name):
+        deflinear(getattr(lax, _name))
 
 
 def _dynamic_slice_jet_rule(primals_in, series_in, **params):
